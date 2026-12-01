@@ -1,0 +1,358 @@
+---
+title: "DS400_Final_Project"
+author: "Lehiwa Wong-Frank"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+# Final Project
+
+My final project is about watershed restoration on Kahoʻolawe and the relationship between storm rainfall, runoff volume, and suspended-sediment export toward nearshore coral reefs from Water Years 2007 to 2009.
+
+## Library
+
+```{r}
+library(dplyr)
+library(tidyverse)
+library(tidybayes)
+library(broom.mixed)
+library(ggpubr)
+library(rstanarm)
+options(mc.cores = parallel::detectCores())
+```
+
+## Data
+
+This dataset (kahoolawe_storm_events_with_rain.csv) is compiled from the
+USGS National Water Information System (NWIS) stream gages at Kaulana
+Gulch and Hakioawa Gulch alongside USGS Open-File Report 2010-1182
+(https://pubs.usgs.gov/publication/ofr20101182). In the dataset, each
+row is one watershed's hydrological response during a specific storm
+event, so every storm appears twice—once for Hakioawa and once for
+Kaulana across 31 storm events from Water Years 2007 to 2009.
+
+```{r}
+storms_raw <- read.csv("kahoolawe_storm_events_with_rain.csv") 
+```
+
+## Cleaning the data
+
+```{r}
+# 1. Inspect summary statistics and check missing sediment records
+summary(storms_raw |> select(rain_in, peak_flow_cfs, runoff_ft3, max_ssc_mgL, load_tons))
+
+# Check which storms lack sediment records (Hakioawa had no automated sampler in WY 2007)
+storms_raw |>
+  count(site, water_year, sediment_record)
+
+# 2. Create clean watershed labels, binary restoration indicator, and log-transformed variables
+# Adding +1 to runoff_ft3 and +0.1 to load_tons handles zero-flow storm events cleanly on a log scale
+storms <- storms_raw |>
+  mutate(
+    watershed = ifelse(site == "Kaulana", "Kaulana (Restored)", "Hakioawa (Unrestored)"),
+    is_kaulana = ifelse(site == "Kaulana", 1L, 0L),
+    log_runoff = log(runoff_ft3 + 1),
+    log_load = log(load_tons + 0.1)
+  )
+
+# Center log_runoff so the model intercept represents average storm runoff, improving MCMC sampling efficiency
+storms <- storms |>
+  mutate(log_runoff_c = log_runoff - mean(log_runoff, na.rm = TRUE))
+
+# 3. Filter to paired_sediment == 1 (n = 38 rows across 19 simultaneous storm pairs)
+# This removes WY 2007 events where Kaulana had a sediment sampler but Hakioawa did not
+paired_storms <- storms |>
+  filter(paired_sediment == 1, !is.na(log_load), !is.na(log_runoff)) |>
+  mutate(log_runoff_c = log_runoff - mean(log_runoff, na.rm = TRUE))
+
+# 4. Reshape paired storms side-by-side (one row per storm) to compare Hakioawa vs. Kaulana directly
+storm_pairs <- paired_storms |>
+  group_by(storm_id, water_year, rain_in) |>
+  summarise(
+    n_rows        = n(),
+    hak_runoff    = runoff_ft3[site == "Hakioawa"][1],
+    kau_runoff    = runoff_ft3[site == "Kaulana"][1],
+    hak_load_tons = load_tons[site == "Hakioawa"][1],
+    kau_load_tons = load_tons[site == "Kaulana"][1],
+    .groups = "drop"
+  ) |>
+  filter(n_rows == 2) |>
+  mutate(load_diff = hak_load_tons - kau_load_tons)
+```
+
+## Watershed Runoff & Reef Turbidity Explained
+
+There are many ocean and weather factors—such as wind, swell, and
+tides—that affect nearshore water clarity on Kahoʻolawe's north coast.
+Instead of looking at all oceanographic variables, we focus specifically
+on storm-driven watershed runoff and suspended-sediment export
+(load_tons). On Kahoʻolawe, decades of grazing and military bombing
+stripped native vegetation and left exposed red hardpan soil. When heavy
+rainstorms hit, bare watersheds like Hakioawa shed rapid overland runoff
+loaded with red dirt. When that sediment plume enters the shallow ocean,
+it causes sharp spikes in nearshore turbidity (measured in NTUs —
+Nephelometric Turbidity Units), clouding the water and smothering coral
+reefs (Presto et al., 2010). Why watershed restoration matters: native
+revegetation in Kaulana anchors soil and slows surface water, reducing
+the volume of muddy runoff reaching the reef after a storm.
+
+## Background Information
+Sediment export of unrestored Hakioawa compared to restored Kaulana (per paired storm)
+
+```{r}
+ggplot(data = storm_pairs, aes(x = kau_load_tons + 0.1, y = hak_load_tons + 0.1)) +
+  geom_point(size = 2.5, alpha = 0.85, color = "#2C3E50") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  scale_x_log10(labels = scales::comma) +
+  scale_y_log10(labels = scales::comma) +
+  labs(
+    title = "Paired Storm Sediment Load: Hakioawa vs. Kaulana (Log10 Scale)",
+    subtitle = "Points above the red 1:1 dashed line indicate more mud exported from unrestored Hakioawa",
+    x = "Restored Kaulana Sediment Load (tons + 0.1)",
+    y = "Unrestored Hakioawa Sediment Load (tons + 0.1)"
+  ) +
+  theme_minimal()
+```
+
+## What is the average storm runoff and sediment load by watershed?
+
+```{r}
+# Compare mean and median runoff across all 31 storms
+storms |>
+  group_by(watershed) |>
+  summarize(
+    n_storms = n(),
+    mean_runoff_ft3 = mean(runoff_ft3, na.rm = TRUE),
+    median_runoff_ft3 = median(runoff_ft3, na.rm = TRUE)
+  )
+
+# Compare mean and median sediment export across the 19 paired-sampler storms
+paired_storms |>
+  group_by(watershed) |>
+  summarize(
+    n_paired_storms = n(),
+    mean_load_tons = mean(load_tons, na.rm = TRUE),
+    median_load_tons = median(load_tons, na.rm = TRUE),
+    max_load_tons = max(load_tons, na.rm = TRUE)
+  )
+
+# Visual comparison of storm sediment export by watershed
+ggplot(data = paired_storms, aes(x = watershed, y = load_tons + 0.1, fill = watershed)) +
+  geom_boxplot(alpha = 0.8) +
+  geom_jitter(width = 0.12, size = 2, alpha = 0.8) +
+  scale_y_log10(labels = scales::comma) +
+  scale_fill_manual(values = c("Hakioawa (Unrestored)" = "#C0392B", "Kaulana (Restored)" = "#1E8449")) +
+  labs(
+    title = "Suspended-Sediment Export per Storm by Watershed (n = 19 Paired Storms)",
+    x = NULL,
+    y = "Sediment Load (tons + 0.1, log10 scale)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## Checking Exceptions (Storms Where Restored Kaulana Exported More Sediment)
+
+```{r}
+# Storms where Kaulana had MORE sediment load than Hakioawa
+more_sed_kaulana <- storm_pairs |>
+  filter(kau_load_tons > hak_load_tons)
+
+more_sed_kaulana |>
+  arrange(load_diff) |>
+  head(10)
+```
+
+## How storm runoff volume drives sediment load across both watersheds
+
+```{r}
+ggplot(data = paired_storms, aes(x = log_runoff, y = log_load, color = watershed)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE) +
+  scale_color_manual(values = c("Hakioawa (Unrestored)" = "#C0392B", "Kaulana (Restored)" = "#1E8449")) +
+  labs(
+    title = "Log Storm Sediment Load vs. Log Runoff Volume",
+    x = "Log Runoff Volume: log(ft³ + 1)",
+    y = "Log Sediment Load: log(tons + 0.1)",
+    color = "Watershed"
+  ) +
+  theme_minimal()
+```
+
+Restoration does not eliminate sediment during every single small event, and once water is flowing, higher runoff volume increases sediment load in both gulches.
+
+## Model Question
+In Kahoʻolawe's north-coast watersheds from Water Years 2007 to 2009, how strongly does storm runoff volume (log_runoff_c) predict suspended-sediment export (log_load), and does restored Kaulana still show a lower sediment response after accounting for storm-to-storm intensity differences?
+
+## Complete Pooling (throwing all storms into one model)
+Significant p-value threshold = 0.05. Pearson $R$ ranges from -1 to 1 (closer to 1 is strong positive correlation, -1 is negative correlation, closer to 0 is no correlation).
+
+```{r}
+ggplot(paired_storms, aes(x = log_runoff, y = log_load)) +
+  geom_point(alpha = 0.75, size = 2.5) +
+  geom_smooth(method = "lm", color = "blue") +
+  labs(
+    x = "Log Storm Runoff Volume: log(ft³ + 1)",
+    y = "Log Suspended Sediment Load: log(tons + 0.1)"
+  ) +
+  stat_cor(method = "pearson",
+           label.x.npc = "left",
+           label.y.npc = "top") +
+  theme_minimal()
+```
+
+```{r}
+# Complete pooled Bayesian linear regression model
+kaho_complete_pooled <- stan_glm(
+  log_load ~ log_runoff_c + is_kaulana,
+  data = paired_storms,
+  family = gaussian(),
+  prior_intercept = normal(0, 2.5, autoscale = TRUE),
+  prior = normal(0, 2.5, autoscale = TRUE),
+  prior_aux = exponential(1, autoscale = TRUE),
+  chains = 4, iter = 5000 * 2, cores = 4, seed = 84735, refresh = 0
+)
+```
+
+```{r}
+tidy(kaho_complete_pooled, conf.int = TRUE, conf.level = 0.80)
+```
+
+In the complete pooled model, storm runoff volume has a strong positive association with suspended-sediment export (log_load).
+
+The 80% posterior credible interval for log_runoff_c is entirely above zero (0.46 to 0.62), with a posterior median estimate of about 0.54. Because both variables are on the natural log scale, a 1% increase in storm runoff volume increases suspended-sediment export by roughly 0.54%.
+
+Meanwhile, once we control for runoff volume, the direct site indicator is_kaulana has an estimate of 0.37 with an 80% credible interval crossing zero (-0.46 to 1.21).
+
+This complete pooled model mixes all 38 observations together and treats observations from the same rainstorm (storm_id) as completely independent. However, each storm hit Kaulana and Hakioawa on the exact same days—so massive Kona storms produce high runoff and sediment in both watersheds simultaneously, while tiny showers produce almost none in either.
+
+## Partial Pooling with Hierarchical Models
+```{r}
+# Partial Pooling with random intercepts by storm_id
+kaho_model_1 <- stan_glmer(
+  log_load ~ log_runoff_c + is_kaulana + (1 | storm_id),
+  data = paired_storms,
+  family = gaussian(),
+  prior_intercept = normal(0, 2.5, autoscale = TRUE),
+  prior = normal(0, 2.5, autoscale = TRUE),
+  prior_aux = exponential(1, autoscale = TRUE),
+  prior_covariance = decov(reg = 1, conc = 1, shape = 2, scale = 0.5),
+  adapt_delta = 0.999,
+  chains = 4, iter = 4000 * 2, cores = 4, seed = 84735, refresh = 0
+)
+
+saveRDS(kaho_model_1, "kaho_model_1.rds")
+```
+
+log_load ~ log_runoff_c + is_kaulana: on average, log suspended-sediment export (log_load) increases linearly with centered log runoff volume (log_runoff_c) with slope $\beta_1$, while $\beta_2$ measures any remaining baseline difference for restored Kaulana (is_kaulana = 1) compared to unrestored Hakioawa (is_kaulana = 0) at the same runoff volume.(1 | storm_id): each storm event $j$ gets its own baseline shift $b_j$. Big multi-day rainstorms naturally generate higher sediment movement across both gulches than brief dry-season showers. Observations from the same storm are therefore treated as paired/related rather than independent, with $b_jN(0, σ_b²) sharing information across storms. family = gaussian(): the outcome log_load is continuous on the log scale, modeled with a normal likelihood $\mathcal{N}(\mu_i, \sigma_y^2)$ captures residual storm-to-watershed variation.
+
+- **`log_load ~ log_runoff_c + is_kaulana`**: On average, log suspended-sediment export (`log_load`) increases in a straight line as storm runoff volume (`log_runoff_c`) increases. The watershed indicator (`is_kaulana`) tests whether restored Kaulana exports a different amount of sediment than unrestored Hakioawa when both have the exact same runoff volume.
+
+- **`(1 | storm_id)`**: Each storm event gets its own baseline shift. Heavy rainstorms naturally wash more mud down both gulches than light showers, so observations from the same storm are treated as paired rather than completely independent. Grouping by `storm_id` lets the model share information across all 19 storms.
+
+- **`family = gaussian()`**: Because `log_load` is a continuous measurement on the log scale, the model uses a normal (bell-curve) likelihood around the predicted average, with residual error $\sigma_y$ capturing left-over storm-to-storm scatter.
+
+**The priors (our starting assumptions before seeing the storm data):**
+
+- **`prior_intercept = normal(0, 2.5, autoscale = TRUE)`**: Before looking at the data, we center the expected log sediment export at average runoff around `0` with a wide spread (automatically scaled by `rstanarm` to match the units of `log_load`). This keeps our starting guess neutral so the real storm data determines the baseline.
+- **`prior = normal(0, 2.5, autoscale = TRUE)`**: We start with a neutral assumption centered at `0`—meaning we do not force the model to assume runoff or restoration helps or hurts before seeing the numbers. The wide standard deviation lets the observed data determine the slopes.
+- **`prior_aux = exponential(1, autoscale = TRUE)`**: A gentle starting prior that keeps the residual scatter ($\sigma_y$) strictly positive, since standard deviation cannot be negative.
+- **`prior_covariance = decov(reg = 1, conc = 1, shape = 2, scale = 0.5)`**: A gentle prior controlling how much baseline sediment levels vary from storm to storm ($\sigma_b$), helping the sampler explore smoothly across our 19 paired storms.
+
+**The sampling settings (how R maps out the posterior):**
+
+- **`chains = 4`**: Runs four separate MCMC chains from different starting points so we can verify they all agree on the same answer ($\hat{R} \approx 1.00$).
+- **`iter = 4000 * 2`**: Each chain runs 8,000 iterations—discarding the first 4,000 warmup steps and keeping 4,000 steps per chain—giving us **16,000 total posterior draws** to summarize our estimates and credible intervals.
+- **`adapt_delta = 0.999`**: Tells the sampler to take smaller, more careful steps during warmup so it does not miss narrow corners in the hierarchical model.
+- **`seed = 84735`**: Locks in the random number generator so anyone running this code gets the exact same numbers every time.
+- **`saveRDS()`**: Saves our fitted model (`kaho_model_1.rds`) to the project folder so it can be reloaded anytime without re-running the sampling.
+
+```{r}
+tidy_summary_1 <- tidy(kaho_model_1, effects = "fixed",
+                       conf.int = TRUE, conf.level = 0.80)
+tidy_summary_1
+```
+
+```{r}
+# Posterior summaries of storm-specific random intercepts
+kaho_storm_summaries <- kaho_model_1 |>
+  spread_draws(`(Intercept)`, b[, storm]) |>
+  mutate(storm_intercept = `(Intercept)` + b) |>
+  select(-`(Intercept)`, -b) |>
+  median_qi(.width = 0.80) |>
+  select(storm, storm_intercept, .lower, .upper)
+
+head(kaho_storm_summaries, 10)
+```
+
+```{r}
+B0 <- tidy_summary_1$estimate[1]   # intercept at average log runoff (Hakioawa)
+B1 <- tidy_summary_1$estimate[2]   # log_runoff_c slope
+B2 <- tidy_summary_1$estimate[3]   # is_kaulana shift
+
+mean_runoff <- mean(paired_storms$log_runoff, na.rm = TRUE)
+
+# Create a grid of log_runoff values for both watersheds
+kaho_grid <- expand_grid(
+  log_runoff = seq(0, 15, length.out = 60),
+  is_kaulana = c(0L, 1L)
+) |>
+  mutate(
+    log_runoff_c = log_runoff - mean_runoff,
+    watershed = ifelse(is_kaulana == 1L, "Kaulana (Restored)", "Hakioawa (Unrestored)")
+  )
+
+kaho_grid |>
+  add_epred_draws(kaho_model_1, ndraws = 150, re_formula = NA) |>
+  ggplot(aes(x = log_runoff, y = .epred, color = watershed)) +
+  geom_line(aes(group = interaction(.draw, watershed)), alpha = 0.12) +
+  geom_point(data = paired_storms, aes(x = log_runoff, y = log_load), size = 2.2, alpha = 0.85) +
+  scale_color_manual(values = c("Hakioawa (Unrestored)" = "#C0392B", "Kaulana (Restored)" = "#1E8449")) +
+  labs(
+    title = "Posterior Expected Sediment Load vs. Storm Runoff Volume",
+    subtitle = "150 posterior draws from partial-pooling hierarchical model (kaho_model_1)",
+    x = "Log Storm Runoff Volume: log(ft³ + 1)",
+    y = "Log Suspended Sediment Load: log(tons + 0.1)",
+    color = "Watershed"
+  ) +
+  theme_minimal()
+```
+
+In the partial pooling model (kaho_model_1), pairing observations by storm_id confirms that storm runoff volume remains the primary driver of suspended-sediment export: the posterior median slope is 0.53 with an 80% credible interval from 0.40 to 0.67 (entirely above zero). At the same time, the direct watershed offset is_kaulana remains centered near zero (0.35, 80% CrI -0.49 to 1.20), showing that per cubic foot of water, Kaulana and Hakioawa carry similar sediment concentrations once runoff is underway.
+
+## Takeaway
+In Kahoʻolawe's north-coast watersheds from Water Years 2007 to 2009, storm runoff volume strongly drives suspended-sediment export toward the shallow reef, and native plant restoration in Kaulana reduces coastal sediment loading by cutting total storm runoff volume rather than altering sediment concentration per unit of flow.
+
+Total Coastal Sediment Reduction: Across the 19 paired storms, unrestored Hakioawa exported an average of 198.3 tons of sediment per storm (median 5.20 tons, max 1,463.4 tons) compared to 29.0 tons in restored Kaulana (median 0.09 tons, max 151.2 tons)—an 85.4% reduction in mean sediment mass reaching the coast.
+
+How the Bayesian Model Explains It: In both the complete pooling (0.54, 80% CrI 0.46 to 0.62) and partial pooling (0.53, 80% CrI 0.40 to 0.67) models, log_runoff_c has a strong positive effect on log_load, while the direct site shift is_kaulana overlaps zero (0.35, 80% CrI -0.49 to 1.20). Because restored vegetation in Kaulana absorbs rainfall and lowers storm runoff volume by 78.9% (40,719 ft³ vs. 192,784 ft³ mean across all 31 storms), far less mud washes down the gulch into the ocean.
+
+Connection to Nearshore Reef Turbidity (NTUs): Lower land-based sediment delivery off Kaulana directly aligns with USGS nearshore buoy findings (Presto et al., 2010), where post-storm ocean turbidity spikes off restored Kaulana (16.80 NTU mean) were lower and less extreme than off unrestored Hakioawa (17.51 NTU mean).
+
+## Limitations
+Unarchived High-Frequency Ocean NTU Logs: Raw 15-minute nearshore ocean turbidity sensor time series from USGS OFR 2010-1037 were not publicly archived as standalone CSV files, so our models use watershed sediment export (load_tons) as the direct physical driver of coastal turbidity rather than modeling continuous ocean NTU directly.Sample Size & Zero-Inflated Events: Filtering to simultaneous sediment-sampler storms leaves $n = 38$ observations across 19 storms, and several small storms produced zero runoff (runoff_ft3 = 0), requiring a +1 / +0.1 log offset that can compress small-event differences.Missing Oceanographic Controls: Nearshore water cloudiness after a storm is also influenced by wave resuspension, trade-wind speed, and coastal currents, which are not included in the watershed gage dataset.
+
+## Next Steps
+Two-Part Bayesian Hurdle Model: Fit a hierarchical hurdle model that separately models (1) the probability that a rainstorm triggers surface flow (flowed = 1 vs. 0) using Bayesian logistic regression and (2) the continuous sediment load (load_tons) given that flow occurred.
+Varying Slopes by Watershed: Allow the runoff-to-sediment slope (log_runoff_c) to vary between Kaulana and Hakioawa ((1 + log_runoff_c | watershed)) to test whether mature native root systems also reduce soil erodibility during extreme Kona storms.
+
+## Sources
+Johnson, A. A., Ott, M. Q., & Dogucu, M. (2022). Bayes Rules! An Introduction to Applied Bayesian Modeling. Chapman and Hall/CRC. https://www.bayesrulesbook.com
+
+Kahoʻolawe Island Reserve Commission (KIRC) & Hawaiʻi Department of Health (DOH). USGS DOH II Turbidity Report: Nearshore Turbidity off Kaulana and Hakioawa Watersheds. https://www.kahoolawe.hawaii.gov/plans/USGS%20DOH%20II%20Turbidity%20Report.pdf
+
+Presto, M. K., Storlazzi, C. D., Logan, J. B., & Grossman, E. E. (2010). Turbidity on the shallow reef off Kaulana and Hakioawa watersheds, north coast of Kahoʻolawe, Hawaiʻi. U.S. Geological Survey Open-File Report 2010-1037. https://pubs.usgs.gov/publication/ofr20101037
+
+Stock, J. D., Rosener, M., Schmidt, K. M., Hanshaw, M. N., Brooks, B. A., Tribble, G., & Jacobi, J. D. (2010). Streamflow, suspended-sediment, and soil-erosion data from the Kaulana and Hakioawa watersheds, Kahoʻolawe, Hawaiʻi, 2006–2010. U.S. Geological Survey Open-File Report 2010-1182. https://pubs.usgs.gov/publication/ofr20101182
+
+U.S. Geological Survey (USGS). National Water Information System (NWIS): Sites 16682000 (Kaulana Gulch) & 16681000 (Hakioawa Gulch). https://waterdata.usgs.gov/nwis
+
+
